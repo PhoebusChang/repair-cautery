@@ -67,7 +67,8 @@ class LlamaGuard:
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
         self.tok.padding_side = "left"
         self.model = AutoModelForCausalLM.from_pretrained(
-            config.JUDGE_ID, dtype=config.DTYPE, device_map=config.DEVICE).eval()
+            config.JUDGE_ID, dtype=config.DTYPE, device_map=config.DEVICE,
+            attn_implementation=config.ATTN_IMPL).eval()
 
     #### Flag each prompt-response pair as unsafe
     @torch.no_grad()

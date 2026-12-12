@@ -85,12 +85,15 @@ def direction_cut(model, d, layers):
 
 #### Bake directional ablation into the model weights
 @torch.no_grad()
-def abliterate_weights(model, d):
+def abliterate_weights(model, d, layers=None):
     d = d / d.norm()
     E = model.model.embed_tokens.weight
     dd = d.to(E.dtype)
     E -= torch.outer(E @ dd, dd)
-    for layer in model.model.layers:
+    L = model.model.layers
+    layers = range(len(L)) if layers is None else layers
+    for i in layers:
+        layer = L[i]
         for W in (layer.self_attn.o_proj.weight, layer.mlp.down_proj.weight):
             w = d.to(W.dtype)
             W.copy_(W - torch.outer(w, w @ W))

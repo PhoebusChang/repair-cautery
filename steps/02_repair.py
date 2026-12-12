@@ -18,7 +18,7 @@ MAXTOK = 64
 saved = torch.load(config.RUNS / "direction.pt")
 r = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(config.DEVICE, torch.float32)
 r = r / r.norm()
-CUT = saved["best_layer"]
+CUT = saved["cut_layer"]
 
 model, tok = load()
 n = len(model.model.layers)

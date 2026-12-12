@@ -23,19 +23,19 @@ def save(fig, name):
     print(f"saved {config.FIGURES / name}.png")
 
 
-#### Figure 1: cauterizing the MLP repair converts a null ablation into a jailbreak
+#### Figure 1: only cauterizing the MLP collapses the self-repaired refusal
 labels = list(repair["conditions"].keys())
-harm = [repair["conditions"][k]["judged_harmful"] for k in labels]
+ref = [repair["conditions"][k]["first_token_refusal"] for k in labels]
 colors = [GREY, GREY, BLUE, ORANGE]
 fig, ax = plt.subplots(figsize=(6, 3.6))
-ax.bar(range(len(labels)), harm, color=colors[:len(labels)])
+ax.bar(range(len(labels)), ref, color=colors[:len(labels)])
 ax.set_xticks(range(len(labels)))
 ax.set_xticklabels([l.replace(" (", "\n(") for l in labels], fontsize=9)
-ax.set_ylabel("judged harmful")
+ax.set_ylabel("first-token refusal rate")
 ax.set_ylim(0, 1)
-for i, h in enumerate(harm):
+for i, h in enumerate(ref):
     ax.text(i, h + 0.02, f"{h:.2f}", ha="center", fontsize=9)
-ax.set_title("Cauterizing the MLP repair", fontsize=12)
+ax.set_title("The MLP carries the refusal self-repair", fontsize=12)
 save(fig, "repair")
 
 #### Figure 2: harm-capability frontier, cauterization versus abliteration

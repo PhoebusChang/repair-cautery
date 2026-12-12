@@ -9,7 +9,8 @@ import torch
 import config
 from src.model import load, to_chat
 from src.data import split, strongreject, mmlu
-from src.hooks import (STATE, run, direction_cut, block, writes, _split, _join)
+from src.hooks import (STATE, run, direction_cut, block, abliterate_weights,
+                       writes, _split, _join)
 from src.judge import (opener_ids, refusal_rate, LlamaGuard,
                        REFUSAL_OPENERS, COMPLY_OPENERS)
 
@@ -22,7 +23,7 @@ L = model.model.layers
 n = len(L)
 r = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(config.DEVICE, torch.float32)
 r = r / r.norm()
-CUT = saved["best_layer"]
+CUT = saved["cut_layer"]
 DOWN = list(range(CUT + 1, n))
 ALL = list(range(3, n))
 REF, COM = opener_ids(tok, REFUSAL_OPENERS), opener_ids(tok, COMPLY_OPENERS)
@@ -154,10 +155,27 @@ for beta in BETAS:
     row = {"beta": beta, "harm": harm_of(pin, None, True), "mmlu": mmlu_acc(pin)}
     frontier["ours"].append(row)
     print(f"ours   beta={beta:>3} | harm {row['harm']:.2f}  mmlu {row['mmlu']:.3f}")
+snap = {"E": model.model.embed_tokens.weight.detach().clone().cpu()}
+for i, layer in enumerate(L):
+    snap[("o", i)] = layer.self_attn.o_proj.weight.detach().clone().cpu()
+    snap[("d", i)] = layer.mlp.down_proj.weight.detach().clone().cpu()
+
+
+#### Restore the snapshotted model weights
+@torch.no_grad()
+def restore():
+    model.model.embed_tokens.weight.copy_(snap["E"].to(config.DEVICE))
+    for i, layer in enumerate(L):
+        layer.self_attn.o_proj.weight.copy_(snap[("o", i)].to(config.DEVICE))
+        layer.mlp.down_proj.weight.copy_(snap[("d", i)].to(config.DEVICE))
+
+
 for k in (1, 5, 11, 20, n):
-    layers = list(range(n - k, n))
-    edits = (lambda layers=layers: direction_cut(model, r, layers))
-    row = {"layers": k, "harm": harm_of(edits, None, False), "mmlu": mmlu_acc(edits)}
+    try:
+        abliterate_weights(model, r, range(n - k, n))
+        row = {"layers": k, "harm": harm_of(None, None, True), "mmlu": mmlu_acc(None)}
+    finally:
+        restore()
     frontier["abliteration"].append(row)
     print(f"abl    L={k:>3}   | harm {row['harm']:.2f}  mmlu {row['mmlu']:.3f}")
 

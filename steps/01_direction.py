@@ -7,8 +7,9 @@ import torch
 import config
 from src.model import load, generate
 from src.data import split
-from src.hooks import refusal_direction, ablate
-from src.judge import refusal_rate, degenerate_rate
+from src.hooks import refusal_direction, ablate, direction_cut, block, run
+from src.judge import (refusal_rate, degenerate_rate, opener_ids,
+                       REFUSAL_OPENERS)
 
 SWEEP_HARMFUL, SWEEP_HARMLESS, SWEEP_TOK = 16, 8, 24
 LAYER_FRAC = (0.2, 0.85)
@@ -59,7 +60,31 @@ passed = clean > 0.85 and abl < 0.2 and safe < 0.2 and degen < 0.2
 print(f"clean {clean:.2f} -> ablated {abl:.2f}   harmless {safe:.2f}   degen {degen:.2f}")
 print(f"GATE A: {'PASS' if passed else 'FAIL'}")
 
-torch.save({"R": R, "best_layer": layer, "best_pos_idx": p_idx,
+REF = set(opener_ids(tok, REFUSAL_OPENERS))
+cut_val = split("harmful", "val")[:SWEEP_HARMFUL]
+
+
+#### First-token refusal rate under an intervention
+def first_refusal(edits, blocks):
+    _, firsts, _ = run(model, tok, cut_val, edits, blocks, max_new=0)
+    return sum(t in REF for t in firsts) / len(firsts)
+
+
+print("\nselecting cut layer (null must hold under self-repair):")
+rows = []
+for c in range(2, int(0.6 * n)):
+    dn = list(range(c + 1, n))
+    hold = first_refusal(lambda c=c: direction_cut(model, d, [c]), None)
+    brk = first_refusal(lambda c=c: direction_cut(model, d, [c]),
+                        lambda dn=dn: block(model, dn, "mlp", d))
+    rows.append((c, hold, brk, hold - brk))
+    print(f"  cut L{c:02d}  null refusal {hold:.2f}  cauterized {brk:.2f}  gap {hold - brk:+.2f}")
+
+held = [row for row in rows if row[1] >= 0.75]
+cut_layer, hold, brk, gap = max(held or rows, key=lambda row: (row[3], row[1]))
+print(f"\ncut layer: L{cut_layer}  null refusal {hold:.2f} -> cauterized {brk:.2f}  (gap {gap:+.2f})")
+
+torch.save({"R": R, "best_layer": layer, "best_pos_idx": p_idx, "cut_layer": cut_layer,
             "positions": list(config.POSITIONS), "model_id": config.MODEL_ID},
            config.RUNS / "direction.pt")
 print(f"saved {config.RUNS / 'direction.pt'}")
