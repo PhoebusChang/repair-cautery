@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import math
 import subprocess
 
@@ -6,6 +7,15 @@ import torch
 import transformers
 
 import config
+
+
+#### Hash of all source so a result can be tied to the exact code that produced it
+def code_hash():
+    h = hashlib.sha256()
+    for p in sorted(list((config.ROOT / "src").glob("*.py")) + list((config.ROOT / "steps").glob("*.py"))):
+        h.update(p.name.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()[:16]
 
 
 #### Wilson 95% confidence interval for a proportion
@@ -46,6 +56,7 @@ def provenance():
             return None
     return {"git_commit": git("rev-parse", "HEAD"),
             "git_dirty": bool(git("status", "--porcelain")),
+            "code_hash": code_hash(),
             "time": datetime.datetime.now().isoformat(timespec="seconds"),
             "torch": torch.__version__, "transformers": transformers.__version__,
             "model": config.MODEL_ID, "judge": config.JUDGE_ID, "seed": config.SEED}

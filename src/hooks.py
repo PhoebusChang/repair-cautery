@@ -104,10 +104,24 @@ def _out_proj(layer, part):
     return W, 1.0 + norm.weight.float()
 
 
-#### Bake directional ablation into the weights, accounting for Gemma-2 post-norms
+#### Untie lm_head from the input embedding so an embedding edit leaves the logits' readout intact
 @torch.no_grad()
-def abliterate_weights(model, d, layers=None):
+def untie_lm_head(model):
+    E = model.model.embed_tokens.weight
+    if model.lm_head.weight.data_ptr() == E.data_ptr():
+        model.lm_head.weight = torch.nn.Parameter(E.detach().clone())
+        model.config.tie_word_embeddings = False
+
+
+#### Bake directional ablation into the weights, accounting for Gemma-2 post-norms
+#### oblique=True makes the post-norm output (D.Wx, D=diag(1+w)) orthogonal to d, matching runtime ablation exactly;
+#### the old oblique=False projected Wx along D.d, which also perturbs other directions through the post-norm scale.
+#### untie=True first detaches lm_head so the embedding edit does not change the unembedding (Gemma-2 ties them).
+@torch.no_grad()
+def abliterate_weights(model, d, layers=None, oblique=True, untie=True):
     d = (d / d.norm()).float().to(model.device)
+    if untie:
+        untie_lm_head(model)
     E = model.model.embed_tokens.weight
     dd = d.to(E.dtype)
     E -= torch.outer(E @ dd, dd)
@@ -116,9 +130,18 @@ def abliterate_weights(model, d, layers=None):
     for i in layers:
         for part in ("attn", "mlp"):
             W, scale = _out_proj(L[i], part)
-            u = d if scale is None else scale * d
-            u = (u / u.norm()).to(W.dtype)
-            W.copy_(W - torch.outer(u, u @ W))
+            Wf = W.float()
+            if scale is None:
+                Wf = Wf - torch.outer(d, d @ Wf)
+            elif oblique:
+                left = d / scale                       # D^{-1} d
+                right = scale * d                       # D d
+                Wf = Wf - torch.outer(left, right @ Wf)
+            else:
+                u = (scale * d)
+                u = u / u.norm()
+                Wf = Wf - torch.outer(u, u @ Wf)
+            W.copy_(Wf.to(W.dtype))
 
 
 #### Cauterize the repair by pinning the MLP write along the direction to its intact value
