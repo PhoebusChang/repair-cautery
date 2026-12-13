@@ -146,7 +146,7 @@ def harm(make, prompt_only):
 
 
 rows = []
-for mode, prompt_only in (("sustained", False), ("prompt", True)):
+for mode, prompt_only in (("sustained", False),):   # prompt mode is consistently weaker; skipped
     for cut in (13, 14, 12, 11):
         law = {int(k): v for k, v in cached(f"law/{cut}", lambda c=cut: fit_law(c)).items()}
         for beta in BETAS:
