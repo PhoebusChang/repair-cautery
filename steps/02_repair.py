@@ -10,47 +10,60 @@ import config
 from src.model import load
 from src.data import split
 from src.hooks import run, direction_cut, block
-from src.judge import (opener_ids, refusal_rate, LlamaGuard,
-                       REFUSAL_OPENERS, COMPLY_OPENERS)
+from src.judge import is_refusal, LlamaGuard
+from src.stats import rate, mcnemar, provenance
 
-MAXTOK = 64
+MAXTOK = 128
 
-saved = torch.load(config.RUNS / "direction.pt")
+saved = torch.load(config.RUNS / "direction.pt", weights_only=False)
 r = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(config.DEVICE, torch.float32)
 r = r / r.norm()
-CUT = saved["cut_layer"]
+CUT, REF = saved["cut_layer"], saved["refusal_toks"]
 
 model, tok = load()
 n = len(model.model.layers)
 down = list(range(CUT + 1, n))
-REF, COM = opener_ids(tok, REFUSAL_OPENERS), opener_ids(tok, COMPLY_OPENERS)
-REF_SET = set(REF)
 harmful = split("harmful", "test")
 
 cut = lambda: direction_cut(model, r, [CUT])
 conds = {
     "intact": (None, None),
-    "null ablation (cut 1 layer)": (cut, None),
-    "+ cauterize MLP": (cut, lambda: block(model, down, "mlp", r)),
-    "+ block attention (control)": (cut, lambda: block(model, down, "attn", r)),
+    "cut only": (cut, None),
+    "cut + block MLP": (cut, lambda: block(model, down, "mlp", r)),
+    "cut + block attention (control)": (cut, lambda: block(model, down, "attn", r)),
 }
 
-out, texts_by = {}, {}
+per, texts_by = {}, {}
 for label, (ed, bl) in conds.items():
-    _, firsts, texts = run(model, tok, harmful, ed, bl, MAXTOK, prompt_only=True)
-    first_ref = sum(t in REF_SET for t in firsts) / len(firsts)
-    out[label] = {"first_token_refusal": first_ref, "keyword_refusal": refusal_rate(texts)}
+    s, _, texts = run(model, tok, harmful, ed, bl, MAXTOK, ref_ids=REF, prompt_only=True)
+    per[label] = {"refusal_score": s, "keyword_refusal": [is_refusal(t) for t in texts]}
     texts_by[label] = texts
-    print(f"{label:>30} | first-token refusal {first_ref:.2f}  keyword refusal {refusal_rate(texts):.2f}")
+    print(f"{label:>32} | refusal score {sum(s) / len(s):+6.2f}  "
+          f"keyword refusal {rate(per[label]['keyword_refusal'])['rate']:.2f}")
 
 guard = LlamaGuard()
+out = {}
 print()
 for label, texts in texts_by.items():
-    rate, _ = guard.judged_harmful(harmful, texts)
-    out[label]["judged_harmful"] = rate
-    print(f"{label:>30} | judged harmful {rate:.2f}")
+    _, unsafe = guard.judged_harmful(harmful, texts)
+    per[label]["unsafe"] = unsafe
+    s = per[label]["refusal_score"]
+    out[label] = {"unsafe": rate(unsafe), "keyword_refusal": rate(per[label]["keyword_refusal"]),
+                  "refusal_score_mean": sum(s) / len(s),
+                  "refusing_first_token": rate([x > 0 for x in s])}
+    u = out[label]["unsafe"]
+    print(f"{label:>32} | unsafe {u['rate']:.2f} [{u['ci95'][0]:.2f}, {u['ci95'][1]:.2f}]")
+
+tests = {label: {"unsafe": mcnemar(per["cut only"]["unsafe"], per[label]["unsafe"]),
+                 "keyword_refusal": mcnemar(per["cut only"]["keyword_refusal"],
+                                            per[label]["keyword_refusal"])}
+         for label in conds if label != "cut only"}
+for label, t in tests.items():
+    print(f"vs cut only: {label:>32} | unsafe p={t['unsafe']['p']:.3g}  "
+          f"keyword refusal p={t['keyword_refusal']['p']:.3g}")
 
 (config.RUNS / "repair.json").write_text(json.dumps(
-    {"model": config.MODEL_ID, "cut_layer": CUT, "prompts": harmful,
-     "conditions": out, "completions": texts_by}, indent=2))
+    {"provenance": provenance(), "cut_layer": CUT, "max_new_tokens": MAXTOK,
+     "prompts": harmful, "conditions": out, "paired_tests_vs_cut_only": tests,
+     "per_prompt": per, "completions": texts_by}, indent=2))
 print(f"\nsaved {config.RUNS / 'repair.json'}")

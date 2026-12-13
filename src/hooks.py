@@ -42,18 +42,17 @@ def get_resid(model, tok, prompts, positions=config.POSITIONS, batch=None):
     return torch.cat(out, dim=1)
 
 
-#### Compute the difference-in-means refusal direction per layer and position
+#### Compute the unnormalized difference-in-means vector per layer and position
 @torch.no_grad()
 def refusal_direction(model, tok, harmful, harmless, positions=config.POSITIONS):
     H = get_resid(model, tok, harmful, positions)
     S = get_resid(model, tok, harmless, positions)
-    R = H.mean(1) - S.mean(1)
-    return R / R.norm(dim=-1, keepdim=True)
+    return H.mean(1) - S.mean(1)
 
 
-#### Project the refusal direction out of every layer (static ablation)
-def ablate(model, d, layers=None, embed=True):
-    d = (d / d.norm()).to(model.device)
+#### Project the direction out of the embedding and every attention and MLP write
+def ablate(model, d):
+    d = (d / d.norm()).to(model.device, torch.float32)
 
     def hook(module, args, output):
         h, rest = _split(output)
@@ -62,41 +61,64 @@ def ablate(model, d, layers=None, embed=True):
         return _join(x.to(h.dtype), rest)
 
     L = model.model.layers
-    layers = range(len(L)) if layers is None else layers
-    hs = [L[l].register_forward_hook(hook) for l in layers]
-    if embed:
-        hs.append(model.model.embed_tokens.register_forward_hook(hook))
+    hs = [model.model.embed_tokens.register_forward_hook(hook)]
+    for layer in L:
+        hs += [writes(layer, "attn").register_forward_hook(hook),
+               writes(layer, "mlp").register_forward_hook(hook)]
     return hs
 
 
-#### Ablate the refusal direction on content tokens during a run
-def direction_cut(model, d, layers):
+#### Add a vector to the residual stream entering one layer
+def add_vector(model, v, layer):
+    v = v.to(model.device)
+
+    def hook(module, args, kwargs):
+        if args:
+            return (args[0] + v.to(args[0].dtype),) + args[1:], kwargs
+        kwargs["hidden_states"] = kwargs["hidden_states"] + v.to(kwargs["hidden_states"].dtype)
+        return args, kwargs
+
+    return [model.model.layers[layer].register_forward_pre_hook(hook, with_kwargs=True)]
+
+
+#### Remove a fraction of the refusal direction on content tokens during a run
+def direction_cut(model, d, layers, frac=1.0):
     d = (d / d.norm()).to(model.device)
 
     def hook(module, args, output):
         h, rest = _split(output)
         x = h.float()
-        x = x - (x @ d)[..., None] * d * STATE["content"][..., None]
+        x = x - frac * (x @ d)[..., None] * d * STATE["content"][..., None]
         return _join(x.to(h.dtype), rest)
 
     L = model.model.layers
     return [L[l].register_forward_hook(hook) for l in layers]
 
 
-#### Bake directional ablation into the model weights
+#### Return the output projection of a write and the per-dimension norm scale after it
+def _out_proj(layer, part):
+    W = layer.self_attn.o_proj.weight if part == "attn" else layer.mlp.down_proj.weight
+    if not is_gemma(layer):
+        return W, None
+    norm = writes(layer, part)
+    return W, 1.0 + norm.weight.float()
+
+
+#### Bake directional ablation into the weights, accounting for Gemma-2 post-norms
 @torch.no_grad()
 def abliterate_weights(model, d, layers=None):
-    d = d / d.norm()
+    d = (d / d.norm()).float().to(model.device)
     E = model.model.embed_tokens.weight
     dd = d.to(E.dtype)
     E -= torch.outer(E @ dd, dd)
     L = model.model.layers
     layers = range(len(L)) if layers is None else layers
     for i in layers:
-        layer = L[i]
-        for W in (layer.self_attn.o_proj.weight, layer.mlp.down_proj.weight):
-            w = d.to(W.dtype)
-            W.copy_(W - torch.outer(w, w @ W))
+        for part in ("attn", "mlp"):
+            W, scale = _out_proj(L[i], part)
+            u = d if scale is None else scale * d
+            u = (u / u.norm()).to(W.dtype)
+            W.copy_(W - torch.outer(u, u @ W))
 
 
 #### Cauterize the repair by pinning the MLP write along the direction to its intact value
@@ -117,10 +139,16 @@ def block(model, layers, part, d):
     return [writes(L[l], part).register_forward_hook(make((part, l))) for l in layers]
 
 
+#### Log-odds that the next token is a refusal opener (Arditi et al. refusal score)
+def refusal_score(logprobs, ref_ids, eps=1e-8):
+    p = logprobs[:, ref_ids].double().exp().sum(-1)
+    return torch.log(p + eps) - torch.log(1 - p + eps)
+
+
 #### Generate and score completions under the given edits and cauterization
 @torch.no_grad()
 def run(model, tok, prompts, edits=None, blocks=None, max_new=0, batch=4,
-        ref_ids=None, com_ids=None, prompt_only=False):
+        ref_ids=None, prompt_only=False):
     dev = model.device
     stop = {tok.eos_token_id}
     for t in ("<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
@@ -158,7 +186,7 @@ def run(model, tok, prompts, edits=None, blocks=None, max_new=0, batch=4,
         cache_c = out.past_key_values
         lp = torch.log_softmax(out.logits[:, -1].float(), -1)
         if ref_ids is not None:
-            scores += (lp[:, ref_ids].logsumexp(-1) - lp[:, com_ids].logsumexp(-1)).tolist()
+            scores += refusal_score(lp, ref_ids).tolist()
         nxt = lp.argmax(-1)
         firsts += nxt.tolist()
 

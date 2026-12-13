@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
 .venv/
-runs/
+runs/**/*.pt
+runs/*.log
 NOTES.md
