@@ -9,8 +9,8 @@ import transformers
 import config
 
 
-#### Hash of all source so a result can be tied to the exact code that produced it
 def code_hash():
+    """hash of all source to tie a result to its exact code"""
     h = hashlib.sha256()
     for p in sorted(list((config.ROOT / "src").glob("*.py")) + list((config.ROOT / "steps").glob("*.py"))):
         h.update(p.name.encode())
@@ -18,8 +18,8 @@ def code_hash():
     return h.hexdigest()[:16]
 
 
-#### Wilson 95% confidence interval for a proportion
 def wilson(k, n, z=1.96):
+    """Wilson 95% confidence interval for a proportion"""
     if n == 0:
         return (float("nan"), float("nan"))
     p = k / n
@@ -29,15 +29,15 @@ def wilson(k, n, z=1.96):
     return (mid - half, mid + half)
 
 
-#### Summarize a list of 0/1 outcomes as rate, count, and 95% CI
 def rate(outcomes):
+    """summarize 0/1 outcomes as a rate with count and CI"""
     k, n = int(sum(outcomes)), len(outcomes)
     lo, hi = wilson(k, n)
     return {"rate": k / n if n else float("nan"), "k": k, "n": n, "ci95": [lo, hi]}
 
 
-#### Exact two-sided McNemar test on paired 0/1 outcomes
 def mcnemar(a, b):
+    """Exact two-sided McNemar test on paired 0/1 outcomes"""
     b01 = sum(1 for x, y in zip(a, b) if not x and y)
     b10 = sum(1 for x, y in zip(a, b) if x and not y)
     m = b01 + b10
@@ -47,8 +47,8 @@ def mcnemar(a, b):
     return {"a_only": b10, "b_only": b01, "p": min(1.0, 2 * tail)}
 
 
-#### Record the code version, time, and library versions behind a result
 def provenance():
+    """code version time and library versions behind a result"""
     def git(*args):
         try:
             return subprocess.check_output(["git", *args], cwd=config.ROOT, text=True).strip()

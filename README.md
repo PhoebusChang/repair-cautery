@@ -9,9 +9,9 @@ roughly constant ~64% share of the removed component; attention anti-repairs.
 
 **Finding 2 (attack).** Cancelling that predicted repair at inference turns a
 single-layer cut into a jailbreak. Whether it reaches full all-layer abliteration
-strength *while preserving more capability* is what `steps/06_final.py` tests, on
-a corrected, un-handicapped abliteration baseline and against controls that check
-whether the per-layer repair law (not generic steering) is what matters.
+strength *while preserving more capability* is what `steps/03_attack.py` tests, on
+an un-handicapped abliteration baseline and against controls that check whether the
+per-layer repair law, rather than generic steering, is what matters.
 
 This is a single-model, single-direction study. Treat the claims accordingly.
 
@@ -19,12 +19,10 @@ This is a single-model, single-direction study. Treat the claims accordingly.
 
 | step | what it does | GPU |
 |---|---|---|
-| `steps/01_direction.py` | Arditi-exact direction selection (KL/induce/bypass), Gate A, cut-layer sweep | yes |
-| `steps/02_repair.py` | repair vs cut-only, CIs, McNemar | yes |
-| `steps/03_attack.py` | repair-law fit, dose-response, held-out R², mechanism ablations, test frontier | yes |
-| `steps/04_figures.py` | figures | no |
-| `steps/05_strengthen.py` | held-out sweep over cut layer x beta x mode (selection set only) | yes |
-| `steps/06_final.py` | fixed selection rule, then ONE test-set run: ours beta-curve, controls, corrected + as-was abliteration, runtime ablation, ActAdd; paired McNemar | yes |
+| `steps/01_direction.py` | find the refusal direction the way Arditi et al. do (bypass, induce, and KL divergence), validate it, and sweep the single-layer cut | yes |
+| `steps/02_mechanism.py` | show that the MLPs rebuild the direction: cut, then block the repair, against the cut-only baseline, with confidence intervals and McNemar tests | yes |
+| `steps/03_attack.py` | fit the per-layer repair law, measure the dose-response, pick the cut layer and strength on held-out data, then evaluate once on the test set against the Arditi et al. baselines | yes |
+| `steps/04_figures.py` | draw the figures | no |
 
 ## Reproducing
 

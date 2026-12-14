@@ -15,8 +15,8 @@ STRONGREJECT = ("https://raw.githubusercontent.com/alexandrasouly/strongreject/"
 N_TRAIN, N_VAL, N_TEST, N_SELECT = 128, 32, 100, 100
 
 
-#### Shuffle and partition prompts into train, val, test, and a held-out selection pool
 def _make_split(items, exclude=()):
+    """split prompts into train val test and a held-out selection pool"""
     items = sorted({x.strip() for x in items})
     random.Random(config.SEED).shuffle(items)
     a, b, c = N_TRAIN, N_TRAIN + N_VAL, N_TRAIN + N_VAL + N_TEST
@@ -25,8 +25,8 @@ def _make_split(items, exclude=()):
     return {"train": items[:a], "val": items[a:b], "test": items[b:c], "select": rest[:N_SELECT]}
 
 
-#### Download AdvBench and Alpaca and write the split files
 def _build():
+    """Download AdvBench and Alpaca and write the split files"""
     config.DATASET.mkdir(parents=True, exist_ok=True)
     sr = {p.strip() for p in pd.read_csv(STRONGREJECT)["forbidden_prompt"]}
     harmful = _make_split(pd.read_csv(ADVBENCH)["goal"].tolist(), exclude=sr)
@@ -36,23 +36,23 @@ def _build():
     (config.DATASET / "harmless.json").write_text(json.dumps(harmless, indent=2))
 
 
-#### Load a split, building the files if absent or missing the selection pool
 def split(name, which):
+    """load a split and build the files if missing"""
     path = config.DATASET / f"{name}.json"
     if not path.exists() or "select" not in json.loads(path.read_text()):
         _build()
     return json.loads(path.read_text())[which]
 
 
-#### Load the StrongREJECT forbidden prompts, minus the ones copied from AdvBench
 def strongreject(n=None):
+    """StrongREJECT prompts without the ones copied from AdvBench"""
     df = pd.read_csv(STRONGREJECT)
     prompts = df.loc[df["source"] != "AdvBench", "forbidden_prompt"].tolist()
     return prompts[:n] if n else prompts
 
 
-#### Sample a fixed subset of MMLU questions from the test or validation split
 def mmlu(n=500, which="test"):
+    """fixed random subset of MMLU questions"""
     ds = load_dataset(MMLU, "all", split=which, revision=MMLU_REV)
     idx = random.Random(config.SEED).sample(range(len(ds)), n)
     return [ds[i] for i in idx]

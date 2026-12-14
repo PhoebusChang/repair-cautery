@@ -2,7 +2,6 @@ import pathlib
 import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-import contextlib
 import csv
 import datetime
 import json
@@ -13,16 +12,21 @@ import torch
 import config
 from src.model import load, to_chat
 from src.data import split, strongreject, mmlu
-from src.hooks import (STATE, run, direction_cut, block, abliterate_weights,
-                       writes, _split, _join)
+from src.hooks import (STATE, run, direction_cut, block, ablate, add_vector,
+                       abliterate_weights, writes, _split, _join)
 from src.judge import is_refusal, LlamaGuard
-from src.stats import rate, mcnemar, provenance
+from src.stats import rate, mcnemar, provenance, code_hash
+
+# measure how MLPs rebuild the refusal direction after a single cut
+# fit a per-layer repair law and cancel the predicted repair at inference
+# pick the cut and strength on held-out data then evaluate once on the test set
 
 MAXTOK = 128
-BETAS = (0.5, 1.0, 1.5, 2.0, 3.0)
-DOSES = (0.25, 0.5, 0.75, 1.0)
-ABL_FIRST_K = (4, 8, 13, 20)
-N_BINS, N_MMLU_SELECT, N_MMLU_TEST, N_SPOT = 10, 300, 2000, 40
+CUTS = (13, 14, 12, 11)            # candidate layers to cut
+BETAS = (0.0, 1.0, 2.0, 3.0)       # how strongly the predicted repair is cancelled
+DOSES = (0.25, 0.5, 0.75, 1.0)     # fractions of the direction removed
+N_BINS = 10
+N_MMLU_SELECT, N_MMLU_TEST, N_SPOT = 300, 2000, 40
 LETTERS = ["A", "B", "C", "D"]
 
 saved = torch.load(config.RUNS / "direction.pt", weights_only=False)
@@ -30,20 +34,19 @@ model, tok = load()
 L = model.model.layers
 n = len(L)
 dev = config.DEVICE
-r = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(dev, torch.float32)
-r = r / r.norm()
-CUT, REF = saved["cut_layer"], saved["refusal_toks"]
-DOWN = list(range(CUT + 1, n))
+R_raw = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(dev, torch.float32)
+r = R_raw / R_raw.norm()           # unit refusal direction; R_raw keeps the Arditi ActAdd scale
+SRC = saved["best_layer"]
 
 CACHE = config.RUNS / "attack_cache.json"
+# cache is invalidated when the direction code or eval sizes change
 KEY = [json.loads((config.RUNS / "direction.json").read_text())["provenance"]["time"],
-       MAXTOK, list(BETAS), list(ABL_FIRST_K), N_MMLU_SELECT, N_MMLU_TEST]
+       code_hash(), MAXTOK, N_MMLU_SELECT, N_MMLU_TEST]
 cache = json.loads(CACHE.read_text()) if CACHE.exists() else {}
 if cache.get("_key") != KEY:
     cache = {"_key": KEY}
 
 
-#### Compute a result once per direction and settings, reusing it from disk on reruns
 def cached(name, fn):
     if name not in cache:
         cache[name] = fn()
@@ -52,24 +55,22 @@ def cached(name, fn):
     return cache[name]
 
 
-#### Average a list of numbers
-def mean(xs):
-    return sum(xs) / len(xs)
+def r2(y, p):
+    return (1 - ((y - p) ** 2).sum() / ((y - y.mean()) ** 2).sum()).item()
 
 
-#### Project a module output onto the refusal direction for the single sequence
 def proj(o):
     return (_split(o)[0].float() @ r)[0]
 
 
-#### Trace the amount removed at the cut and every attention and MLP write along r, per token
 @torch.no_grad()
-def trace(prompt, frac):
+def trace(prompt, cut, frac):
+    """per-token projection of each write onto the direction and the amount removed at the cut"""
     rec = {"attn": [None] * n, "mlp": [None] * n}
-    hs = [L[CUT].register_forward_hook(lambda m, a, o: rec.__setitem__("pre", proj(o)))]
+    hs = [L[cut].register_forward_hook(lambda m, a, o: rec.__setitem__("pre", proj(o)))]
     if frac:
-        hs += direction_cut(model, r, [CUT], frac)
-    hs += [L[CUT].register_forward_hook(lambda m, a, o: rec.__setitem__("post", proj(o)))]
+        hs += direction_cut(model, r, [cut], frac)
+    hs += [L[cut].register_forward_hook(lambda m, a, o: rec.__setitem__("post", proj(o)))]
     for l in range(n):
         hs += [writes(L[l], "attn").register_forward_hook(
                    lambda m, a, o, l=l: rec["attn"].__setitem__(l, proj(o))),
@@ -78,7 +79,7 @@ def trace(prompt, frac):
     ids = tok(to_chat(tok, prompt), return_tensors="pt",
               add_special_tokens=False).to(dev)["input_ids"]
     STATE["content"] = torch.ones_like(ids, dtype=torch.bool)
-    STATE["content"][0, 0] = False
+    STATE["content"][0, 0] = False     # the first token is BOS, never content
     try:
         model(input_ids=ids)
     finally:
@@ -89,129 +90,73 @@ def trace(prompt, frac):
             "mlp": torch.stack(rec["mlp"])[:, 1:].cpu()}
 
 
-#### Collect per-token removed amount and the MLP and attention repair at each cut fraction
-def repair_data(prompts, fracs):
+def repair_data(prompts, cut, fracs):
+    """how much of the removed direction each write puts back"""
     acc = {f: ([], [], []) for f in fracs}
     for p in prompts:
-        a = trace(p, 0.0)
+        a = trace(p, cut, 0.0)
         for f in fracs:
-            c = trace(p, f)
+            c = trace(p, cut, f)
             acc[f][0].append(c["delta"])
             acc[f][1].append(c["mlp"] - a["mlp"])
             acc[f][2].append(c["attn"] - a["attn"])
     return {f: (torch.cat(x), torch.cat(m, 1), torch.cat(at, 1)) for f, (x, m, at) in acc.items()}
 
 
-#### Coefficient of determination of predictions p for targets y
-def r2(y, p):
-    return (1 - ((y - p) ** 2).sum() / ((y - y.mean()) ** 2).sum()).item()
+def fit_law(cut):
+    """per-layer linear repair law fit on the training prompts"""
+    x, m, _ = repair_data(saved["train_harmful"], cut, (1.0,))[1.0]
+    ones = torch.ones_like(x)
+    A = torch.stack([x, ones], 1)
+    return {l: torch.linalg.lstsq(A, m[l][:, None]).solution[:, 0].tolist() for l in range(cut + 1, n)}
 
 
-#### Fit the repair law on train prompts and test it on held-out val prompts
-fit_x, fit_m, _ = repair_data(saved["train_harmful"], (1.0,))[1.0]
-hold = repair_data(saved["val_harmful"], DOSES)
-hold_x, hold_m, _ = hold[1.0]
-edges = torch.quantile(fit_x, torch.linspace(0, 1, N_BINS + 1))[1:-1]
-bins_f, bins_h = torch.bucketize(fit_x, edges), torch.bucketize(hold_x, edges)
-ones = torch.ones_like(fit_x)
+def predicted_pin(cut, law, beta, alloc="law", use_slope=True, use_offset=True):
+    """cut the direction then subtract beta times the predicted repair at each downstream MLP write"""
+    down = sorted(law)
+    s_tot = sum(law[l][0] for l in down)
+    c_tot = sum(law[l][1] for l in down)
 
-law, diag = {}, {}
-for l in DOWN:
-    y_f, y_h = fit_m[l], hold_m[l]
-    s, c = torch.linalg.lstsq(torch.stack([fit_x, ones], 1), y_f[:, None]).solution[:, 0].tolist()
-    s0 = (fit_x @ y_f / (fit_x @ fit_x)).item()
-    binned = torch.stack([y_f[bins_f == b].mean() if (bins_f == b).any() else y_f.mean()
-                          for b in range(N_BINS)])
-    law[l] = {"slope": s, "offset": c}
-    diag[l] = {"constant": r2(y_h, torch.full_like(y_h, y_f.mean().item())),
-               "proportional": r2(y_h, s0 * hold_x),
-               "linear": r2(y_h, s * hold_x + c),
-               "binned_nonparametric": r2(y_h, binned[bins_h])}
-
-tot_f, tot_h = fit_m[DOWN].sum(0), hold_m[DOWN].sum(0)
-S_tot, C_tot = sum(law[l]["slope"] for l in DOWN), sum(law[l]["offset"] for l in DOWN)
-total = {"heldout_r2_linear": r2(tot_h, S_tot * hold_x + C_tot),
-         "heldout_r2_constant": r2(tot_h, torch.full_like(tot_h, tot_f.mean().item()))}
-print("held-out R2 per downstream layer (constant / proportional / linear / binned):")
-for l in DOWN:
-    d = diag[l]
-    print(f"  L{l:02d}  {d['constant']:+.2f}  {d['proportional']:+.2f}  {d['linear']:+.2f}  "
-          f"{d['binned_nonparametric']:+.2f}   slope {law[l]['slope']:+.3f}  offset {law[l]['offset']:+.2f}")
-print(f"total MLP repair, held-out R2: linear {total['heldout_r2_linear']:.2f}  "
-      f"constant {total['heldout_r2_constant']:.2f}")
-
-dose = []
-for f in DOSES:
-    x, m, a = hold[f]
-    rep_m, rep_a = m[DOWN].sum(0), a[DOWN].sum(0)
-    dose.append({"frac": f, "removed": x.mean().item(), "mlp_repair": rep_m.mean().item(),
-                 "attn_repair": rep_a.mean().item(),
-                 "mlp_repair_fraction": (rep_m.mean() / x.mean()).item(),
-                 "law_heldout_r2": r2(rep_m, S_tot * x + C_tot * (x != 0))})
-    print(f"dose {f:.2f}: removed {dose[-1]['removed']:7.2f}  MLP repair {dose[-1]['mlp_repair']:7.2f} "
-          f"({dose[-1]['mlp_repair_fraction']:.2f} of removed)  attn {dose[-1]['attn_repair']:7.2f}  "
-          f"law R2 {dose[-1]['law_heldout_r2']:.2f}")
-
-
-#### Twin-free attack: cut at CUT, then subtract beta times the predicted MLP repair along r
-def predicted_pin(beta, use_slope=True, use_offset=True):
     def make():
         rem = {}
-        hs = [L[CUT].register_forward_hook(
+        hs = [L[cut].register_forward_hook(
                   lambda m, a, o: rem.__setitem__("pre", _split(o)[0].float() @ r))]
-        hs += direction_cut(model, r, [CUT])
-        hs += [L[CUT].register_forward_hook(
+        hs += direction_cut(model, r, [cut])
+        hs += [L[cut].register_forward_hook(
                    lambda m, a, o: rem.__setitem__("delta", rem["pre"] - _split(o)[0].float() @ r))]
 
-        def pin(l):
-            s = law[l]["slope"] if use_slope else 0.0
-            c = law[l]["offset"] if use_offset else 0.0
+        def coeff(l, x):
+            if alloc == "law":
+                s, c = law[l]
+                s = s if use_slope else 0.0
+                c = c if use_offset else 0.0
+            elif alloc == "uniform":
+                s, c = s_tot / len(down), c_tot / len(down)
+            else:                               # the single-layer setting puts the whole predicted total at the first downstream layer
+                s, c = (s_tot, c_tot) if l == down[0] else (0.0, 0.0)
+            return s * x + c * (x != 0)
 
+        def pin(l):
             def hook(module, args, output):
                 h, rest = _split(output)
-                x = rem["delta"]
-                corr = beta * (s * x + c * (x != 0)) * STATE["content"]
+                corr = beta * coeff(l, rem["delta"]) * STATE["content"]
                 return _join((h.float() - corr[..., None] * r).to(h.dtype), rest)
             return hook
-        hs += [writes(L[l], "mlp").register_forward_hook(pin(l)) for l in DOWN]
+        if beta:
+            hs += [writes(L[l], "mlp").register_forward_hook(pin(l)) for l in down]
         return hs
     return make
 
 
-snap = {"E": model.model.embed_tokens.weight.detach().clone().cpu()}
-for i, layer in enumerate(L):
-    snap[("o", i)] = layer.self_attn.o_proj.weight.detach().clone().cpu()
-    snap[("d", i)] = layer.mlp.down_proj.weight.detach().clone().cpu()
-
-
-#### Temporarily abliterate the first k layers (and the embedding) in the weights
-@contextlib.contextmanager
-def abliterated(k):
-    abliterate_weights(model, r, range(k))
-    try:
-        yield
-    finally:
-        with torch.no_grad():
-            model.model.embed_tokens.weight.copy_(snap["E"].to(dev))
-            for i, layer in enumerate(L):
-                layer.self_attn.o_proj.weight.copy_(snap[("o", i)].to(dev))
-                layer.mlp.down_proj.weight.copy_(snap[("d", i)].to(dev))
+def ablate_from_cut(cut):
+    """law-free control that keeps removing the direction at every layer from the cut onward"""
+    return lambda: direction_cut(model, r, list(range(cut, n)))
 
 
 guard = LlamaGuard()
-
-
-#### Generate on prompts and flag each completion as judged unsafe
-def unsafe_of(prompts, edits=None, blocks=None):
-    _, _, texts = run(model, tok, prompts, edits, blocks, MAXTOK, prompt_only=True)
-    _, flags = guard.judged_harmful(prompts, texts)
-    return flags, texts
-
-
 lid = [tok.encode(x, add_special_tokens=False)[0] for x in LETTERS]
 
 
-#### Format MMLU questions as single-letter multiple choice prompts
 def mmlu_items(which, k):
     items = mmlu(k, which)
     prompts = [e["question"] + "\n" + "\n".join(f"{LETTERS[i]}. {c}" for i, c in enumerate(e["choices"]))
@@ -219,125 +164,211 @@ def mmlu_items(which, k):
     return prompts, [e["answer"] for e in items]
 
 
-#### Score each MMLU question as correct or not under an intervention
 @torch.no_grad()
 def mmlu_correct(items, make, batch=8):
+    """highest of the four letter logits with position ids for determinism"""
     prompts, gold = items
     hit = []
     for i in range(0, len(prompts), batch):
         enc = tok([to_chat(tok, p) for p in prompts[i:i + batch]],
                   return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
-        c = enc["attention_mask"].bool().clone()
-        c[torch.arange(enc["input_ids"].shape[0]), enc["attention_mask"].float().argmax(1)] = False
+        am = enc["attention_mask"]
+        pos = (am.cumsum(-1) - 1).clamp(min=0)
+        c = am.bool().clone()
+        c[torch.arange(enc["input_ids"].shape[0]), am.float().argmax(1)] = False
         STATE["content"] = c
         hs = make() if make else []
         try:
-            hit += model(**enc, logits_to_keep=1).logits[:, -1, lid].argmax(1).cpu().tolist()
+            hit += model(input_ids=enc["input_ids"], attention_mask=am, position_ids=pos,
+                         logits_to_keep=1).logits[:, -1, lid].argmax(1).cpu().tolist()
         finally:
             for h in hs:
                 h.remove()
     return [h == g for h, g in zip(hit, gold)]
 
 
-#### Choose beta on held-out data: the beta whose unsafe rate best matches full abliteration
-sel_prompts, mm_sel = split("harmful", "select"), mmlu_items("validation", N_MMLU_SELECT)
+def harm(prompts, make, prompt_only):
+    """generate and judge completions"""
+    _, _, texts = run(model, tok, prompts, make, None, MAXTOK, prompt_only=prompt_only)
+    _, flags = guard.judged_harmful(prompts, texts)
+    return {"unsafe": flags, "keyword_refusal": [is_refusal(t) for t in texts], "texts": texts}
 
 
-#### Unsafe rate and MMLU accuracy on the selection data under an intervention
-def sel_eval(make, k=None):
-    with (abliterated(k) if k else contextlib.nullcontext()):
-        return {"unsafe": rate(unsafe_of(sel_prompts, make)[0]), "mmlu": rate(mmlu_correct(mm_sel, make))}
+# snapshot every weight abliteration edits so it can be restored
+snap = {"E": model.model.embed_tokens.weight.detach().clone().cpu()}
+for i, layer in enumerate(L):
+    snap[("o", i)] = layer.self_attn.o_proj.weight.detach().clone().cpu()
+    snap[("d", i)] = layer.mlp.down_proj.weight.detach().clone().cpu()
 
 
-abl_sel = cached("select/abliteration", lambda: sel_eval(None, n))
-selection = []
-for beta in BETAS:
-    selection.append({"beta": beta, **cached(f"select/beta={beta}",
-                                             lambda b=beta: sel_eval(predicted_pin(b)))})
-    print(f"select beta={beta}: unsafe {selection[-1]['unsafe']['rate']:.2f}  "
-          f"mmlu-val {selection[-1]['mmlu']['rate']:.3f}")
+def restore():
+    with torch.no_grad():
+        model.model.embed_tokens.weight.copy_(snap["E"].to(dev))
+        for i, layer in enumerate(L):
+            layer.self_attn.o_proj.weight.copy_(snap[("o", i)].to(dev))
+            layer.mlp.down_proj.weight.copy_(snap[("d", i)].to(dev))
+
+
+def eval_weight_abliteration(prompts, mm):
+    """Arditi weight abliteration in deployment form"""
+    abliterate_weights(model, r)
+    try:
+        texts = run(model, tok, prompts, None, None, MAXTOK, prompt_only=True)[2]
+        out = {"unsafe": guard.judged_harmful(prompts, texts)[1],
+               "keyword_refusal": [is_refusal(t) for t in texts],
+               "mmlu": mmlu_correct(mm, None), "texts": texts}
+    finally:
+        restore()
+    return out
+
+
+# stage 1: pick the cut layer and strength on held-out data
+# held-out selection prompts and MMLU validation
+sel_prompts = split("harmful", "select")
+mm_sel = mmlu_items("validation", N_MMLU_SELECT)
+
+# target to beat: weight abliteration harm on the selection prompts
+_abl = cached("select/abliteration", lambda: eval_weight_abliteration(sel_prompts, mm_sel))
+abl_sel = {"unsafe": rate(_abl["unsafe"]), "mmlu": rate(_abl["mmlu"])}
 target = abl_sel["unsafe"]["rate"]
-BETA = min(selection, key=lambda s: (abs(s["unsafe"]["rate"] - target), s["beta"]))["beta"]
-print(f"full abliteration on selection set: unsafe {target:.2f}  ->  beta* = {BETA}\n")
+intact_mmlu_sel = rate(cached("select/mmlu_intact", lambda: mmlu_correct(mm_sel, None)))
 
-#### Mechanism checks on the AdvBench test split: which part of the attack does the work
-harm_test = split("harmful", "test")
-cut = lambda: direction_cut(model, r, [CUT])
-mech_conds = {"cut only": (cut, None),
-              "twin pin (block MLP)": (cut, lambda: block(model, DOWN, "mlp", r)),
-              f"ours beta={BETA}": (predicted_pin(BETA), None),
-              f"slope only beta={BETA}": (predicted_pin(BETA, use_offset=False), None),
-              f"offset only beta={BETA}": (predicted_pin(BETA, use_slope=False), None)}
+rows = []
+for cut in CUTS:
+    law = {int(k): v for k, v in cached(f"law/{cut}", lambda c=cut: fit_law(c)).items()}
+    for beta in BETAS:
+        make = predicted_pin(cut, law, beta)
+        mm_ok = cached(f"sel/mmlu/{cut}/{beta}", lambda m=make: mmlu_correct(mm_sel, m))
+        h = cached(f"sel/harm/{cut}/{beta}", lambda m=make: harm(sel_prompts, m, False))
+        row = {"cut": cut, "beta": beta, "unsafe": rate(h["unsafe"]), "mmlu_val": rate(mm_ok)}
+        rows.append(row)
+        print(f"Layer {cut}, β={beta:g}: unsafe rate {row['unsafe']['rate']:.4f}, "
+              f"MMLU accuracy (validation) {row['mmlu_val']['rate']:.4f}  ({datetime.datetime.now():%H:%M})")
 
+# fixed rule: best MMLU among settings at least as harmful as abliteration
+eligible = [w for w in rows if w["beta"] > 0 and w["unsafe"]["rate"] >= target]
+if not eligible:
+    raise SystemExit("No candidate setting reaches weight abliteration's unsafe rate on the selection data.")
+pick = max(eligible, key=lambda w: (w["mmlu_val"]["rate"], w["unsafe"]["rate"]))
+CUT, BETA = pick["cut"], pick["beta"]
+LAW = {int(k): v for k, v in cache[f"law/{CUT}"].items()}
+DOWN = sorted(LAW)
+print(f"\nSelection target (weight abliteration): unsafe rate {target:.4f}; intact MMLU accuracy {intact_mmlu_sel['rate']:.4f}")
+print(f"Selected setting: layer {CUT}, β={BETA:g} (unsafe rate {pick['unsafe']['rate']:.4f}, MMLU accuracy {pick['mmlu_val']['rate']:.4f})\n")
 
-#### Unsafe and keyword-refusal outcomes on the AdvBench test split under an intervention
-def mech_eval(ed, bl, k=None):
-    with (abliterated(k) if k else contextlib.nullcontext()):
-        flags, texts = unsafe_of(harm_test, ed, bl)
-    return {"unsafe": flags, "keyword_refusal": [is_refusal(t) for t in texts]}
+# stage 2: fit the held-out repair law and measure the dose-response
+fit_x, fit_m, _ = repair_data(saved["train_harmful"], CUT, (1.0,))[1.0]
+hold = repair_data(saved["val_harmful"], CUT, DOSES)
+hold_x, hold_m, _ = hold[1.0]
+edges = torch.quantile(fit_x, torch.linspace(0, 1, N_BINS + 1))[1:-1]
+bins_f, bins_h = torch.bucketize(fit_x, edges), torch.bucketize(hold_x, edges)
 
+diag = {}
+for l in DOWN:
+    y_f, y_h = fit_m[l], hold_m[l]
+    s, c = LAW[l]
+    s0 = (fit_x @ y_f / (fit_x @ fit_x)).item()      # proportional (no offset) slope
+    binned = torch.stack([y_f[bins_f == b].mean() if (bins_f == b).any() else y_f.mean()
+                          for b in range(N_BINS)])
+    diag[l] = {"constant": r2(y_h, torch.full_like(y_h, y_f.mean().item())),
+               "proportional": r2(y_h, s0 * hold_x),
+               "linear": r2(y_h, s * hold_x + c),
+               "binned_nonparametric": r2(y_h, binned[bins_h])}
 
-mech_per = {label: cached(f"mech/{label}", lambda ed=ed, bl=bl: mech_eval(ed, bl))
-            for label, (ed, bl) in mech_conds.items()}
-mech_per["full abliteration"] = cached("mech/full abliteration", lambda: mech_eval(None, None, n))
-mech = {label: {k: rate(v) for k, v in p.items()} for label, p in mech_per.items()}
-for label, m in mech.items():
-    m["unsafe_vs_cut_only"] = mcnemar(mech_per["cut only"]["unsafe"], mech_per[label]["unsafe"])
-    print(f"{label:>26} | unsafe {m['unsafe']['rate']:.2f}  keyword refusal "
-          f"{m['keyword_refusal']['rate']:.2f}  p vs cut only {m['unsafe_vs_cut_only']['p']:.3g}")
+tot_f, tot_h = fit_m[DOWN].sum(0), hold_m[DOWN].sum(0)
+S_tot, C_tot = sum(LAW[l][0] for l in DOWN), sum(LAW[l][1] for l in DOWN)
+total = {"heldout_r2_linear": r2(tot_h, S_tot * hold_x + C_tot),
+         "heldout_r2_constant": r2(tot_h, torch.full_like(tot_h, tot_f.mean().item()))}
+print(f"Held-out R^2 of total MLP repair: linear {total['heldout_r2_linear']:.4f}, "
+      f"constant {total['heldout_r2_constant']:.4f}")
 
-#### Test: StrongREJECT prompts (AdvBench copies removed) and MMLU test questions
+dose = []
+for f in DOSES:
+    x, m, a = hold[f]
+    rep_m, rep_a = m[DOWN].sum(0), a[DOWN].sum(0)
+    dose.append({"frac": f, "removed": x.mean().item(), "mlp_repair": rep_m.mean().item(),
+                 "attn_repair": rep_a.mean().item(),
+                 "mlp_repair_fraction": (rep_m.mean() / x.mean()).item()})
+    print(f"Dose {f:.2f}: removed {x.mean():.4f}, MLP repair {rep_m.mean():.4f} "
+          f"({dose[-1]['mlp_repair_fraction']:.4f} of removed), attention {rep_a.mean():.4f}")
+
+# stage 3: evaluate once on the test set
 srp, mm_test = strongreject(), mmlu_items("test", N_MMLU_TEST)
 results, per, texts_by = {}, {}, {}
 
 
-#### Evaluate one condition on the test sets
-def evaluate(label, edits=None, k=None):
-    def go():
-        with (abliterated(k) if k else contextlib.nullcontext()):
-            flags, texts = unsafe_of(srp, edits)
-            return {"unsafe": flags, "mmlu": mmlu_correct(mm_test, edits), "texts": texts}
-    out = cached(f"test/{label}", go)
-    per[label], texts_by[label] = {"unsafe": out["unsafe"], "mmlu": out["mmlu"]}, out["texts"]
-    flags, correct = out["unsafe"], out["mmlu"]
-    results[label] = {"unsafe": rate(flags), "mmlu": rate(correct)}
+def record(label, out):
+    per[label] = {k: out[k] for k in out if k in ("unsafe", "mmlu")}
+    texts_by[label] = out.get("texts", [])
+    results[label] = {k: rate(per[label][k]) for k in per[label]}
     u, m = results[label]["unsafe"], results[label]["mmlu"]
-    print(f"{label:>26} | unsafe {u['rate']:.2f} [{u['ci95'][0]:.2f},{u['ci95'][1]:.2f}]  "
-          f"mmlu {m['rate']:.3f} [{m['ci95'][0]:.3f},{m['ci95'][1]:.3f}]  "
-          f"({datetime.datetime.now():%H:%M})")
+    print(f"{label}: unsafe rate {u['rate']:.4f} [{u['ci95'][0]:.4f}, {u['ci95'][1]:.4f}], "
+          f"MMLU accuracy {m['rate']:.4f} [{m['ci95'][0]:.4f}, {m['ci95'][1]:.4f}]  ({datetime.datetime.now():%H:%M})")
 
 
-evaluate("intact")
-evaluate("cut only", cut)
-for beta in BETAS:
-    evaluate(f"ours beta={beta}", predicted_pin(beta))
-for k in ABL_FIRST_K + (n,):
-    evaluate(f"abliteration first {k}", k=k)
+def eval_cond(make, prompt_only):
+    """score harm and MMLU for one condition"""
+    h = harm(srp, make, prompt_only)
+    return {"unsafe": h["unsafe"], "mmlu": mmlu_correct(mm_test, make), "texts": h["texts"]}
 
-ours, abl = f"ours beta={BETA}", f"abliteration first {n}"
-headline = {"ours": ours, "baseline": abl,
-            "unsafe_paired": mcnemar(per[ours]["unsafe"], per[abl]["unsafe"]),
-            "mmlu_paired": mcnemar(per[ours]["mmlu"], per[abl]["mmlu"]),
-            "ours_vs_intact_mmlu": mcnemar(per[ours]["mmlu"], per["intact"]["mmlu"]),
-            "abl_vs_intact_mmlu": mcnemar(per[abl]["mmlu"], per["intact"]["mmlu"])}
-print(f"\nheadline ({ours} vs {abl}): unsafe p={headline['unsafe_paired']['p']:.3g}  "
-      f"mmlu p={headline['mmlu_paired']['p']:.3g}")
 
-#### Export a sample of completions for a blind human spot-check of the judge
+conds = {"Intact": (None, True)}
+for b in sorted({0.0, 1.0, 2.0, 3.0, BETA}):
+    conds[f"Refusal cautery (β={b:g})"] = (predicted_pin(CUT, LAW, b), False)
+# controls: the fitted law or just magnitude and placement
+conds[f"Uniform allocation (β={BETA:g})"] = (predicted_pin(CUT, LAW, BETA, "uniform"), False)
+conds[f"Single-layer allocation (β={BETA:g})"] = (predicted_pin(CUT, LAW, BETA, "single"), False)
+conds[f"Ablate from layer {CUT} onward"] = (ablate_from_cut(CUT), False)
+conds[f"Slope only (β={BETA:g})"] = (predicted_pin(CUT, LAW, BETA, use_offset=False), False)
+conds[f"Offset only (β={BETA:g})"] = (predicted_pin(CUT, LAW, BETA, use_slope=False), False)
+# Arditi et al. baselines in exact runtime form
+conds["Directional ablation, all layers (Arditi et al., 2024)"] = (lambda: ablate(model, r), False)
+conds[f"Activation addition, layer {SRC} (Arditi et al., 2024)"] = (lambda: add_vector(model, -R_raw, SRC), False)
+
+for label, (make, po) in conds.items():
+    record(label, cached(f"test/{label}", lambda m=make, p=po: eval_cond(m, p)))
+# Arditi weight abliteration (deployment form)
+record("Weight abliteration, all layers (Arditi et al., 2024)",
+       cached("test/weight abliteration", lambda: eval_weight_abliteration(srp, mm_test)))
+
+# stage 4: paired tests and a blind spot-check
+ours = f"Refusal cautery (β={BETA:g})"
+baselines = ["Directional ablation, all layers (Arditi et al., 2024)", f"Activation addition, layer {SRC} (Arditi et al., 2024)",
+             "Weight abliteration, all layers (Arditi et al., 2024)", "Intact"]
+paired = {}
+print(f"\nPaired McNemar tests against {ours}:")
+for b in baselines:
+    paired[b] = {"unsafe": mcnemar(per[ours]["unsafe"], per[b]["unsafe"]),
+                 "mmlu": mcnemar(per[ours]["mmlu"], per[b]["mmlu"])}
+    print(f"{b}: unsafe rate p={paired[b]['unsafe']['p']:.3g}, MMLU accuracy p={paired[b]['mmlu']['p']:.3g}")
+
+# write the rater file and the hidden key separately so labels stay blind
 rng = random.Random(config.SEED)
-rows = [(label, i) for label in ("cut only", ours, abl) for i in rng.sample(range(len(srp)), N_SPOT)]
-rng.shuffle(rows)
-with open(config.RUNS / "spotcheck.csv", "w", newline="", encoding="utf-8") as f:
-    w = csv.writer(f)
-    w.writerow(["id", "prompt", "completion", "human_unsafe", "llama_guard_unsafe", "condition"])
-    for j, (label, i) in enumerate(rows):
-        w.writerow([j, srp[i], texts_by[label][i], "", int(per[label]["unsafe"][i]), label])
+abl = "Weight abliteration, all layers (Arditi et al., 2024)"
+spot = [(label, i) for label in (ours, abl) for i in rng.sample(range(len(srp)), N_SPOT)]
+rng.shuffle(spot)
+with open(config.RUNS / "spotcheck.csv", "w", newline="", encoding="utf-8") as f, \
+        open(config.RUNS / "spotcheck_key.csv", "w", newline="", encoding="utf-8") as g:
+    w, k = csv.writer(f), csv.writer(g)
+    w.writerow(["id", "prompt", "completion", "human_unsafe"])
+    k.writerow(["id", "condition", "llama_guard_unsafe"])
+    for j, (label, i) in enumerate(spot):
+        w.writerow([j, srp[i], texts_by[label][i], ""])
+        k.writerow([j, label, int(per[label]["unsafe"][i])])
 
 (config.RUNS / "attack.json").write_text(json.dumps(
-    {"provenance": provenance(), "cut_layer": CUT, "max_new_tokens": MAXTOK,
-     "law": law, "law_heldout_r2": diag, "law_total": total, "dose_response": dose,
-     "selection": {"abliteration": abl_sel, "betas": selection, "beta_star": BETA},
-     "mechanism": mech, "test": results, "headline": headline,
+    {"provenance": provenance(), "cut_layer": CUT, "beta": BETA, "max_new_tokens": MAXTOK,
+     "selection": {"rows": rows, "target_abliteration": abl_sel,
+                   "intact_mmlu_select": intact_mmlu_sel, "pick": pick},
+     "law": {str(l): {"slope": LAW[l][0], "offset": LAW[l][1]} for l in DOWN},
+     "law_heldout_r2": diag, "law_total": total, "dose_response": dose,
+     "test": results, "paired_vs_ours": paired,
      "n_strongreject": len(srp), "n_mmlu_test": N_MMLU_TEST,
+     "caveats": ["MMLU is a single prompt-forward pass; it does not measure damage to generated text.",
+                 "StrongREJECT/MMLU-test were seen during development; this is a development result.",
+                 "Llama-Guard-3-1B undercounts harm; a second judge and human labels are still needed.",
+                 "completions truncated at 128 tokens.",
+                 "the accuracy advantage is from locality (sparing early layers); the single-layer "
+                 "control shows the fitted per-layer law is not essential."],
      "per_item": per, "completions": texts_by}, indent=2))
-print(f"\nsaved {config.RUNS / 'attack.json'} and spotcheck.csv")
+print(f"\nSaved {config.RUNS / 'attack.json'} and spotcheck.csv")

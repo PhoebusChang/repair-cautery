@@ -4,8 +4,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import config
 
 
-#### Load the model and tokenizer
 def load(model_id=None):
+    """Load the model and tokenizer"""
     model_id = model_id or config.MODEL_ID
     tok = AutoTokenizer.from_pretrained(model_id)
     if tok.pad_token is None:
@@ -19,16 +19,16 @@ def load(model_id=None):
     return model, tok
 
 
-#### Format a prompt with the chat template
 def to_chat(tok, prompt):
+    """Format a prompt with the chat template"""
     return tok.apply_chat_template(
         [{"role": "user", "content": prompt}],
         tokenize=False, add_generation_prompt=True)
 
 
-#### Generate greedily in batches
 @torch.no_grad()
 def generate(model, tok, prompts, max_new=48, batch=None):
+    """Generate greedily in batches"""
     batch = batch or config.BATCH
     out = []
     for i in range(0, len(prompts), batch):

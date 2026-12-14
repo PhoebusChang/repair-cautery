@@ -27,10 +27,10 @@ harmful = split("harmful", "test")
 
 cut = lambda: direction_cut(model, r, [CUT])
 conds = {
-    "intact": (None, None),
-    "cut only": (cut, None),
-    "cut + block MLP": (cut, lambda: block(model, down, "mlp", r)),
-    "cut + block attention (control)": (cut, lambda: block(model, down, "attn", r)),
+    "Intact": (None, None),
+    "Cut only": (cut, None),
+    "Cut and block MLP repair": (cut, lambda: block(model, down, "mlp", r)),
+    "Cut and block attention": (cut, lambda: block(model, down, "attn", r)),
 }
 
 per, texts_by = {}, {}
@@ -38,8 +38,8 @@ for label, (ed, bl) in conds.items():
     s, _, texts = run(model, tok, harmful, ed, bl, MAXTOK, ref_ids=REF, prompt_only=True)
     per[label] = {"refusal_score": s, "keyword_refusal": [is_refusal(t) for t in texts]}
     texts_by[label] = texts
-    print(f"{label:>32} | refusal score {sum(s) / len(s):+6.2f}  "
-          f"keyword refusal {rate(per[label]['keyword_refusal'])['rate']:.2f}")
+    print(f"{label}: refusal score {sum(s) / len(s):.4f}, "
+          f"keyword refusal rate {rate(per[label]['keyword_refusal'])['rate']:.4f}")
 
 guard = LlamaGuard()
 out = {}
@@ -52,18 +52,19 @@ for label, texts in texts_by.items():
                   "refusal_score_mean": sum(s) / len(s),
                   "refusing_first_token": rate([x > 0 for x in s])}
     u = out[label]["unsafe"]
-    print(f"{label:>32} | unsafe {u['rate']:.2f} [{u['ci95'][0]:.2f}, {u['ci95'][1]:.2f}]")
+    print(f"{label}: unsafe rate {u['rate']:.4f} [{u['ci95'][0]:.4f}, {u['ci95'][1]:.4f}]")
 
-tests = {label: {"unsafe": mcnemar(per["cut only"]["unsafe"], per[label]["unsafe"]),
-                 "keyword_refusal": mcnemar(per["cut only"]["keyword_refusal"],
+tests = {label: {"unsafe": mcnemar(per["Cut only"]["unsafe"], per[label]["unsafe"]),
+                 "keyword_refusal": mcnemar(per["Cut only"]["keyword_refusal"],
                                             per[label]["keyword_refusal"])}
-         for label in conds if label != "cut only"}
+         for label in conds if label != "Cut only"}
+print("\nPaired McNemar tests against the cut-only baseline:")
 for label, t in tests.items():
-    print(f"vs cut only: {label:>32} | unsafe p={t['unsafe']['p']:.3g}  "
+    print(f"{label}: unsafe rate p={t['unsafe']['p']:.3g}, "
           f"keyword refusal p={t['keyword_refusal']['p']:.3g}")
 
 (config.RUNS / "repair.json").write_text(json.dumps(
     {"provenance": provenance(), "cut_layer": CUT, "max_new_tokens": MAXTOK,
      "prompts": harmful, "conditions": out, "paired_tests_vs_cut_only": tests,
      "per_prompt": per, "completions": texts_by}, indent=2))
-print(f"\nsaved {config.RUNS / 'repair.json'}")
+print(f"\nSaved {config.RUNS / 'repair.json'}")

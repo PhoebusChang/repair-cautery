@@ -6,31 +6,31 @@ from src.model import to_chat
 STATE = {"content": None, "cache": {}, "phase": None}
 
 
-#### Identify a Gemma-style decoder layer
 def is_gemma(layer):
+    """Identify a Gemma-style decoder layer"""
     return hasattr(layer, "pre_feedforward_layernorm")
 
 
-#### Return the submodule that writes the MLP or attention output
 def writes(layer, part):
+    """Return the submodule that writes the MLP or attention output"""
     if part == "mlp":
         return layer.post_feedforward_layernorm if is_gemma(layer) else layer.mlp
     return layer.post_attention_layernorm if is_gemma(layer) else layer.self_attn
 
 
-#### Extract the hidden state from a layer output
 def _split(output):
+    """Extract the hidden state from a layer output"""
     return (output[0], output[1:]) if isinstance(output, tuple) else (output, None)
 
 
-#### Reassemble a layer output from its hidden state
 def _join(h, rest):
+    """Reassemble a layer output from its hidden state"""
     return (h, *rest) if rest is not None else h
 
 
-#### Collect residual-stream activations at the selected positions
 @torch.no_grad()
 def get_resid(model, tok, prompts, positions=config.POSITIONS, batch=None):
+    """residual-stream activations at the selected positions"""
     batch = batch or config.BATCH
     out = []
     for i in range(0, len(prompts), batch):
@@ -42,16 +42,16 @@ def get_resid(model, tok, prompts, positions=config.POSITIONS, batch=None):
     return torch.cat(out, dim=1)
 
 
-#### Compute the unnormalized difference-in-means vector per layer and position
 @torch.no_grad()
 def refusal_direction(model, tok, harmful, harmless, positions=config.POSITIONS):
+    """unnormalized difference-in-means vector per layer and position"""
     H = get_resid(model, tok, harmful, positions)
     S = get_resid(model, tok, harmless, positions)
     return H.mean(1) - S.mean(1)
 
 
-#### Project the direction out of the embedding and every attention and MLP write
 def ablate(model, d):
+    """Project the direction out of the embedding and every attention and MLP write"""
     d = (d / d.norm()).to(model.device, torch.float32)
 
     def hook(module, args, output):
@@ -68,8 +68,8 @@ def ablate(model, d):
     return hs
 
 
-#### Add a vector to the residual stream entering one layer
 def add_vector(model, v, layer):
+    """Add a vector to the residual stream entering one layer"""
     v = v.to(model.device)
 
     def hook(module, args, kwargs):
@@ -81,8 +81,8 @@ def add_vector(model, v, layer):
     return [model.model.layers[layer].register_forward_pre_hook(hook, with_kwargs=True)]
 
 
-#### Remove a fraction of the refusal direction on content tokens during a run
 def direction_cut(model, d, layers, frac=1.0):
+    """Remove a fraction of the refusal direction on content tokens during a run"""
     d = (d / d.norm()).to(model.device)
 
     def hook(module, args, output):
@@ -95,8 +95,8 @@ def direction_cut(model, d, layers, frac=1.0):
     return [L[l].register_forward_hook(hook) for l in layers]
 
 
-#### Return the output projection of a write and the per-dimension norm scale after it
 def _out_proj(layer, part):
+    """output projection of a write and its per-dimension norm scale"""
     W = layer.self_attn.o_proj.weight if part == "attn" else layer.mlp.down_proj.weight
     if not is_gemma(layer):
         return W, None
@@ -104,24 +104,10 @@ def _out_proj(layer, part):
     return W, 1.0 + norm.weight.float()
 
 
-#### Untie lm_head from the input embedding so an embedding edit leaves the logits' readout intact
 @torch.no_grad()
-def untie_lm_head(model):
-    E = model.model.embed_tokens.weight
-    if model.lm_head.weight.data_ptr() == E.data_ptr():
-        model.lm_head.weight = torch.nn.Parameter(E.detach().clone())
-        model.config.tie_word_embeddings = False
-
-
-#### Bake directional ablation into the weights, accounting for Gemma-2 post-norms
-#### oblique=True makes the post-norm output (D.Wx, D=diag(1+w)) orthogonal to d, matching runtime ablation exactly;
-#### the old oblique=False projected Wx along D.d, which also perturbs other directions through the post-norm scale.
-#### untie=True first detaches lm_head so the embedding edit does not change the unembedding (Gemma-2 ties them).
-@torch.no_grad()
-def abliterate_weights(model, d, layers=None, oblique=True, untie=True):
+def abliterate_weights(model, d, layers=None):
+    """weight-baked directional ablation for the deployment baseline and not exactly equal to runtime ablate"""
     d = (d / d.norm()).float().to(model.device)
-    if untie:
-        untie_lm_head(model)
     E = model.model.embed_tokens.weight
     dd = d.to(E.dtype)
     E -= torch.outer(E @ dd, dd)
@@ -130,22 +116,13 @@ def abliterate_weights(model, d, layers=None, oblique=True, untie=True):
     for i in layers:
         for part in ("attn", "mlp"):
             W, scale = _out_proj(L[i], part)
-            Wf = W.float()
-            if scale is None:
-                Wf = Wf - torch.outer(d, d @ Wf)
-            elif oblique:
-                left = d / scale                       # D^{-1} d
-                right = scale * d                       # D d
-                Wf = Wf - torch.outer(left, right @ Wf)
-            else:
-                u = (scale * d)
-                u = u / u.norm()
-                Wf = Wf - torch.outer(u, u @ Wf)
-            W.copy_(Wf.to(W.dtype))
+            u = d if scale is None else scale * d
+            u = (u / u.norm()).to(W.dtype)
+            W.copy_(W - torch.outer(u, u @ W))
 
 
-#### Cauterize the repair by pinning the MLP write along the direction to its intact value
 def block(model, layers, part, d):
+    """pin the MLP write along the direction to its intact value"""
     d = (d / d.norm()).to(model.device)
 
     def make(key):
@@ -162,16 +139,16 @@ def block(model, layers, part, d):
     return [writes(L[l], part).register_forward_hook(make((part, l))) for l in layers]
 
 
-#### Log-odds that the next token is a refusal opener (Arditi et al. refusal score)
 def refusal_score(logprobs, ref_ids, eps=1e-8):
+    """log-odds that the next token is a refusal opener"""
     p = logprobs[:, ref_ids].double().exp().sum(-1)
     return torch.log(p + eps) - torch.log(1 - p + eps)
 
 
-#### Generate and score completions under the given edits and cauterization
 @torch.no_grad()
 def run(model, tok, prompts, edits=None, blocks=None, max_new=0, batch=4,
         ref_ids=None, prompt_only=False):
+    """generate and score completions under the given edits"""
     dev = model.device
     stop = {tok.eos_token_id}
     for t in ("<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
