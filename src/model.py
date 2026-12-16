@@ -12,7 +12,7 @@ def load(model_id=None):
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
     model = AutoModelForCausalLM.from_pretrained(
-        model_id, device_map=config.DEVICE, dtype=config.DTYPE,
+        model_id, device_map="auto", dtype=config.DTYPE,
         attn_implementation=config.ATTN_IMPL)
     model.eval()
     model.requires_grad_(False)
@@ -30,11 +30,12 @@ def to_chat(tok, prompt):
 def generate(model, tok, prompts, max_new=48, batch=None):
     """Generate greedily in batches"""
     batch = batch or config.BATCH
+    dev = model.model.embed_tokens.weight.device
     out = []
     for i in range(0, len(prompts), batch):
         enc = tok([to_chat(tok, p) for p in prompts[i:i + batch]],
                   return_tensors="pt", padding=True,
-                  add_special_tokens=False).to(model.device)
+                  add_special_tokens=False).to(dev)
         gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False,
                              pad_token_id=tok.pad_token_id)
         out += tok.batch_decode(gen[:, enc["input_ids"].shape[1]:],

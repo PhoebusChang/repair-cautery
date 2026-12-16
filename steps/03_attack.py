@@ -62,7 +62,13 @@ def r2(y, p):
 
 
 def proj(o):
-    return (_split(o)[0].float() @ r)[0]
+    h = _split(o)[0].float()
+    return (h @ r.to(h.device))[0].to(dev)
+
+
+def projb(o):
+    h = _split(o)[0].float()
+    return h @ r.to(h.device)
 
 
 @torch.no_grad()
@@ -122,10 +128,10 @@ def predicted_pin(cut, law, beta, alloc="law", use_slope=True, use_offset=True):
     def make():
         rem = {}
         hs = [L[cut].register_forward_hook(
-                  lambda m, a, o: rem.__setitem__("pre", _split(o)[0].float() @ r))]
+                  lambda m, a, o: rem.__setitem__("pre", projb(o)))]
         hs += direction_cut(model, r, [cut])
         hs += [L[cut].register_forward_hook(
-                   lambda m, a, o: rem.__setitem__("delta", rem["pre"] - _split(o)[0].float() @ r))]
+                   lambda m, a, o: rem.__setitem__("delta", rem["pre"] - projb(o)))]
 
         def coeff(l, x):
             if alloc == "law":
@@ -141,8 +147,10 @@ def predicted_pin(cut, law, beta, alloc="law", use_slope=True, use_offset=True):
         def pin(l):
             def hook(module, args, output):
                 h, rest = _split(output)
-                corr = beta * coeff(l, rem["delta"]) * STATE["content"]
-                return _join((h.float() - corr[..., None] * r).to(h.dtype), rest)
+                rr = r.to(h.device)
+                c = STATE["content"].to(h.device)
+                corr = beta * coeff(l, rem["delta"].to(h.device)) * c
+                return _join((h.float() - corr[..., None] * rr).to(h.dtype), rest)
             return hook
         if beta:
             hs += [writes(L[l], "mlp").register_forward_hook(pin(l)) for l in down]
@@ -167,9 +175,10 @@ def mmlu_items(which, k):
 
 
 @torch.no_grad()
-def mmlu_correct(items, make, batch=8):
+def mmlu_correct(items, make, batch=None):
     """highest of the four letter logits with position ids for determinism"""
     prompts, gold = items
+    batch = batch or config.BATCH
     hit = []
     for i in range(0, len(prompts), batch):
         enc = tok([to_chat(tok, p) for p in prompts[i:i + batch]],
@@ -205,10 +214,12 @@ for i, layer in enumerate(L):
 
 def restore():
     with torch.no_grad():
-        model.model.embed_tokens.weight.copy_(snap["E"].to(dev))
+        E = model.model.embed_tokens.weight
+        E.copy_(snap["E"].to(E.device))
         for i, layer in enumerate(L):
-            layer.self_attn.o_proj.weight.copy_(snap[("o", i)].to(dev))
-            layer.mlp.down_proj.weight.copy_(snap[("d", i)].to(dev))
+            ow, dw = layer.self_attn.o_proj.weight, layer.mlp.down_proj.weight
+            ow.copy_(snap[("o", i)].to(ow.device))
+            dw.copy_(snap[("d", i)].to(dw.device))
 
 
 def eval_weight_abliteration(prompts, mm):

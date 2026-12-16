@@ -32,7 +32,9 @@ DTYPE = torch.bfloat16
 ATTN_IMPL = "eager"
 
 POSITIONS = (-1, -2, -3, -4, -5)
-BATCH = 4
+# small batch for the sharded large models and a wide one for the rest
+BIG = ("gemma-2-27b-it", "Qwen2.5-32B-Instruct", "Llama-3.3-70B-Instruct")
+BATCH = 16 if MODEL_ID.split("/")[-1] in BIG else 64
 SEED = 0
 
 os.environ.setdefault("HF_HOME", "D:/huggingface")
