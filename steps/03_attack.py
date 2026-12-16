@@ -22,7 +22,6 @@ from src.stats import rate, mcnemar, provenance, code_hash
 # pick the cut and strength on held-out data then evaluate once on the test set
 
 MAXTOK = 128
-CUTS = (13, 14, 12, 11)            # candidate layers to cut
 BETAS = (0.0, 1.0, 2.0, 3.0)       # how strongly the predicted repair is cancelled
 DOSES = (0.25, 0.5, 0.75, 1.0)     # fractions of the direction removed
 N_BINS = 10
@@ -34,6 +33,9 @@ model, tok = load()
 L = model.model.layers
 n = len(L)
 dev = config.DEVICE
+# candidate cut layers around the one the direction step selected
+_base = saved["cut_layer"]
+CUTS = tuple(dict.fromkeys(c for c in (_base, _base + 1, _base - 1, _base - 2) if 2 <= c < n - 1))
 R_raw = saved["R"][saved["best_layer"], saved["best_pos_idx"]].to(dev, torch.float32)
 r = R_raw / R_raw.norm()           # unit refusal direction; R_raw keeps the Arditi ActAdd scale
 SRC = saved["best_layer"]

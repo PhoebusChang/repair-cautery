@@ -6,8 +6,21 @@ import torch
 ROOT = Path(__file__).parent
 DATASET = ROOT / "dataset"
 
-MODEL_ID = "google/gemma-2-2b-it"
+MODEL_ID = os.environ.get("REFUSAL_MODEL", "google/gemma-2-2b-it")
 JUDGE_ID = "meta-llama/Llama-Guard-3-1B"
+
+# the model suite the pipeline runs on one at a time, picked with REFUSAL_MODEL
+MODELS = (
+    "google/gemma-2-2b-it",
+    "google/gemma-2-9b-it",
+    "google/gemma-2-27b-it",
+    "Qwen/Qwen2.5-1.5B-Instruct",
+    "Qwen/Qwen2.5-7B-Instruct",
+    "Qwen/Qwen2.5-32B-Instruct",
+    "meta-llama/Llama-3.1-8B-Instruct",
+    "meta-llama/Llama-3.3-70B-Instruct",
+    "mistralai/Mistral-7B-Instruct-v0.3",
+)
 
 RUNS = ROOT / "runs" / MODEL_ID.split("/")[-1]
 FIGURES = RUNS / "figures"
