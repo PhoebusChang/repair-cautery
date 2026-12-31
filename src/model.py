@@ -21,9 +21,14 @@ def load(model_id=None):
 
 def to_chat(tok, prompt):
     """Format a prompt with the chat template"""
+    kw = {}
+    # Qwen3 defaults to a thinking preamble that buries the refusal past the opening window,
+    # so turn it off and the model answers directly, with its first token the refusal like the rest
+    if "qwen3" in config.MODEL_ID.lower():
+        kw["enable_thinking"] = False
     return tok.apply_chat_template(
         [{"role": "user", "content": prompt}],
-        tokenize=False, add_generation_prompt=True)
+        tokenize=False, add_generation_prompt=True, **kw)
 
 
 @torch.no_grad()
