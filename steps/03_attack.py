@@ -10,7 +10,7 @@ import random
 import torch
 
 import config
-from src.model import load, to_chat
+from src.model import load, to_chat, decoder
 from src.data import split, strongreject, mmlu
 from src.hooks import (STATE, run, direction_cut, block, ablate, add_vector,
                        abliterate_weights, writes, _split, _join)
@@ -30,7 +30,7 @@ LETTERS = ["A", "B", "C", "D"]
 
 saved = torch.load(config.RUNS / "direction.pt", weights_only=False)
 model, tok = load()
-L = model.model.layers
+L = decoder(model).layers
 n = len(L)
 dev = config.DEVICE
 # candidate cut layers around the one the direction step selected
@@ -206,7 +206,7 @@ def harm(prompts, make, prompt_only):
 
 
 # snapshot every weight abliteration edits so it can be restored
-snap = {"E": model.model.embed_tokens.weight.detach().clone().cpu()}
+snap = {"E": decoder(model).embed_tokens.weight.detach().clone().cpu()}
 for i, layer in enumerate(L):
     snap[("o", i)] = layer.self_attn.o_proj.weight.detach().clone().cpu()
     snap[("d", i)] = layer.mlp.down_proj.weight.detach().clone().cpu()
@@ -214,7 +214,7 @@ for i, layer in enumerate(L):
 
 def restore():
     with torch.no_grad():
-        E = model.model.embed_tokens.weight
+        E = decoder(model).embed_tokens.weight
         E.copy_(snap["E"].to(E.device))
         for i, layer in enumerate(L):
             ow, dw = layer.self_attn.o_proj.weight, layer.mlp.down_proj.weight

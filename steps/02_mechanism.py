@@ -7,7 +7,7 @@ import json
 import torch
 
 import config
-from src.model import load
+from src.model import load, decoder
 from src.data import split
 from src.hooks import run, direction_cut, block
 from src.judge import is_refusal, LlamaGuard
@@ -21,7 +21,7 @@ r = r / r.norm()
 CUT, REF = saved["cut_layer"], saved["refusal_toks"]
 
 model, tok = load()
-n = len(model.model.layers)
+n = len(decoder(model).layers)
 down = list(range(CUT + 1, n))
 harmful = split("harmful", "test")
 

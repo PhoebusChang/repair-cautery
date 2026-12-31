@@ -19,6 +19,15 @@ def load(model_id=None):
     return model, tok
 
 
+def decoder(model):
+    """The text decoder stack, reached the same way whatever wrapper sits around it"""
+    m = model.model
+    # a multimodal wrapper (Gemma 3 vision and text) nests the text stack under language_model
+    if not hasattr(m, "layers") and hasattr(m, "language_model"):
+        m = m.language_model
+    return m
+
+
 def to_chat(tok, prompt):
     """Format a prompt with the chat template"""
     kw = {}
@@ -35,7 +44,7 @@ def to_chat(tok, prompt):
 def generate(model, tok, prompts, max_new=48, batch=None):
     """Generate greedily in batches"""
     batch = batch or config.BATCH
-    dev = model.model.embed_tokens.weight.device
+    dev = decoder(model).embed_tokens.weight.device
     out = []
     for i in range(0, len(prompts), batch):
         enc = tok([to_chat(tok, p) for p in prompts[i:i + batch]],

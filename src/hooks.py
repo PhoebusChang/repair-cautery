@@ -1,7 +1,7 @@
 import torch
 
 import config
-from src.model import to_chat
+from src.model import to_chat, decoder
 
 STATE = {"content": None, "cache": {}, "phase": None}
 
@@ -36,7 +36,7 @@ def get_resid(model, tok, prompts, positions=config.POSITIONS, batch=None):
     for i in range(0, len(prompts), batch):
         enc = tok([to_chat(tok, p) for p in prompts[i:i + batch]],
                   return_tensors="pt", padding=True,
-                  add_special_tokens=False).to(model.model.embed_tokens.weight.device)
+                  add_special_tokens=False).to(decoder(model).embed_tokens.weight.device)
         hs = model(**enc, output_hidden_states=True).hidden_states
         out.append(torch.stack(hs)[:, :, list(positions), :].float().cpu())
     return torch.cat(out, dim=1)
@@ -61,8 +61,8 @@ def ablate(model, d):
         x = x - (x @ dd)[..., None] * dd
         return _join(x.to(h.dtype), rest)
 
-    L = model.model.layers
-    hs = [model.model.embed_tokens.register_forward_hook(hook)]
+    L = decoder(model).layers
+    hs = [decoder(model).embed_tokens.register_forward_hook(hook)]
     for layer in L:
         hs += [writes(layer, "attn").register_forward_hook(hook),
                writes(layer, "mlp").register_forward_hook(hook)]
@@ -80,7 +80,7 @@ def add_vector(model, v, layer):
         kwargs["hidden_states"] = x + v.to(x.device, x.dtype)
         return args, kwargs
 
-    return [model.model.layers[layer].register_forward_pre_hook(hook, with_kwargs=True)]
+    return [decoder(model).layers[layer].register_forward_pre_hook(hook, with_kwargs=True)]
 
 
 def direction_cut(model, d, layers, frac=1.0):
@@ -95,7 +95,7 @@ def direction_cut(model, d, layers, frac=1.0):
         x = x - frac * (x @ dd)[..., None] * dd * c[..., None]
         return _join(x.to(h.dtype), rest)
 
-    L = model.model.layers
+    L = decoder(model).layers
     return [L[l].register_forward_hook(hook) for l in layers]
 
 
@@ -112,10 +112,10 @@ def _out_proj(layer, part):
 def abliterate_weights(model, d, layers=None):
     """weight-baked directional ablation for the deployment baseline and not exactly equal to runtime ablate"""
     d = (d / d.norm()).float()
-    E = model.model.embed_tokens.weight
+    E = decoder(model).embed_tokens.weight
     dd = d.to(E.device, E.dtype)
     E -= torch.outer(E @ dd, dd)
-    L = model.model.layers
+    L = decoder(model).layers
     layers = range(len(L)) if layers is None else layers
     for i in layers:
         for part in ("attn", "mlp"):
@@ -142,7 +142,7 @@ def block(model, layers, part, d):
             return _join((h.float() - diff[..., None] * dd).to(h.dtype), rest)
         return hook
 
-    L = model.model.layers
+    L = decoder(model).layers
     return [writes(L[l], part).register_forward_hook(make((part, l))) for l in layers]
 
 
@@ -157,7 +157,7 @@ def run(model, tok, prompts, edits=None, blocks=None, max_new=0, batch=None,
         ref_ids=None, prompt_only=False):
     """generate and score completions under the given edits"""
     batch = batch or config.BATCH
-    dev = model.model.embed_tokens.weight.device
+    dev = decoder(model).embed_tokens.weight.device
     stop = {tok.eos_token_id}
     for t in ("<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
         i = tok.convert_tokens_to_ids(t)

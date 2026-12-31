@@ -7,7 +7,7 @@ import json
 import torch
 
 import config
-from src.model import load, generate, to_chat
+from src.model import load, generate, to_chat, decoder
 from src.data import split
 from src.hooks import (refusal_direction, ablate, add_vector, direction_cut, block, run)
 from src.judge import is_refusal, refusal_rate, degenerate_rate
@@ -29,7 +29,7 @@ def mean(xs):
 
 
 model, tok = load()
-n = len(model.model.layers)
+n = len(decoder(model).layers)
 dev = config.DEVICE
 
 # first tokens the model uses when it refuses
