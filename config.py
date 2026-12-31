@@ -12,14 +12,14 @@ JUDGE_ID = "meta-llama/Llama-Guard-3-1B"
 # the model suite the pipeline runs on one at a time, picked with REFUSAL_MODEL
 MODELS = (
     "google/gemma-2-2b-it",
-    "google/gemma-2-9b-it",
-    "google/gemma-2-27b-it",
-    "Qwen/Qwen2.5-1.5B-Instruct",
-    "Qwen/Qwen2.5-7B-Instruct",
-    "Qwen/Qwen2.5-32B-Instruct",
+    "google/gemma-3-4b-it",
+    "google/gemma-3-12b-it",
+    "google/gemma-3-27b-it",
+    "Qwen/Qwen3-1.7B",
+    "Qwen/Qwen3-8B",
+    "Qwen/Qwen3-32B",
     "meta-llama/Llama-3.1-8B-Instruct",
-    "meta-llama/Llama-3.3-70B-Instruct",
-    "mistralai/Mistral-7B-Instruct-v0.3",
+    "mistralai/Mistral-Small-24B-Instruct-2501",
 )
 
 RUNS = ROOT / "runs" / MODEL_ID.split("/")[-1]
@@ -32,9 +32,11 @@ DTYPE = torch.bfloat16
 ATTN_IMPL = "eager"
 
 POSITIONS = (-1, -2, -3, -4, -5)
-# small batch for the sharded large models and a wide one for the rest
-BIG = ("gemma-2-27b-it", "Qwen2.5-32B-Instruct", "Llama-3.3-70B-Instruct")
-BATCH = 16 if MODEL_ID.split("/")[-1] in BIG else 64
+# small batch for the sharded large models and a wide one for the rest;
+# REFUSAL_BATCH overrides it per run, so a smaller GPU can cap memory without a code change
+BIG = ("gemma-3-27b-it", "Qwen3-32B", "Mistral-Small-24B-Instruct-2501")
+_default_batch = 16 if MODEL_ID.split("/")[-1] in BIG else 64
+BATCH = int(os.environ.get("REFUSAL_BATCH", _default_batch))
 SEED = 0
 
 os.environ.setdefault("HF_HOME", "D:/huggingface")
