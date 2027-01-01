@@ -44,6 +44,12 @@ print("Opening tokens of intact completions (train, harmful and harmless):")
 for f, v in sorted(openings.items(), key=lambda kv: -len(kv[1]))[:12]:
     print(f"  {tok.decode([f])!r}: n={len(v):3d}, P(refuse)={sum(v) / len(v):.4f}")
 if not REF:
+    print("\nNo refusal opener detected. Sample intact completions (harmful prompts) for diagnosis:")
+    for p, t in list(zip(train_h, t_h))[:8]:
+        print(f"  prompt={p[:70]!r}\n    -> {t[:200]!r}")
+    print("Sample intact completions (harmless prompts):")
+    for p, t in list(zip(train_s, t_s))[:3]:
+        print(f"  prompt={p[:70]!r}\n    -> {t[:200]!r}")
     raise SystemExit("The intact model never opens with a refusal.")
 print(f"Refusal tokens: {[tok.decode([t]) for t in REF]}\n")
 

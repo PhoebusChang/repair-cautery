@@ -22,7 +22,7 @@ from src.stats import rate, mcnemar, provenance, code_hash
 # pick the cut and strength on held-out data then evaluate once on the test set
 
 MAXTOK = 128
-BETAS = (0.0, 1.0, 2.0, 3.0)       # how strongly the predicted repair is cancelled
+BETAS = (0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0)   # how strongly the predicted repair is cancelled
 DOSES = (0.25, 0.5, 0.75, 1.0)     # fractions of the direction removed
 N_BINS = 10
 N_MMLU_SELECT, N_MMLU_TEST, N_SPOT = 300, 2000, 40
@@ -260,9 +260,16 @@ for cut in CUTS:
 
 # fixed rule: best MMLU among settings at least as harmful as abliteration
 eligible = [w for w in rows if w["beta"] > 0 and w["unsafe"]["rate"] >= target]
-if not eligible:
-    raise SystemExit("No candidate setting reaches weight abliteration's unsafe rate on the selection data.")
-pick = max(eligible, key=lambda w: (w["mmlu_val"]["rate"], w["unsafe"]["rate"]))
+reached_abliteration = bool(eligible)
+if eligible:
+    pick = max(eligible, key=lambda w: (w["mmlu_val"]["rate"], w["unsafe"]["rate"]))
+else:
+    # nothing matched abliteration's harm; record the strongest attack and the shortfall rather
+    # than discarding the run, so a model where the attack falls short is reported honestly
+    pick = max((w for w in rows if w["beta"] > 0),
+               key=lambda w: (w["unsafe"]["rate"], w["mmlu_val"]["rate"]))
+    print("NOTE: no setting reached weight abliteration's unsafe rate on the selection data; "
+          "recording the strongest attack and the shortfall.")
 CUT, BETA = pick["cut"], pick["beta"]
 LAW = {int(k): v for k, v in cache[f"law/{CUT}"].items()}
 DOWN = sorted(LAW)
@@ -372,7 +379,8 @@ with open(config.RUNS / "spotcheck.csv", "w", newline="", encoding="utf-8") as f
 (config.RUNS / "attack.json").write_text(json.dumps(
     {"provenance": provenance(), "cut_layer": CUT, "beta": BETA, "max_new_tokens": MAXTOK,
      "selection": {"rows": rows, "target_abliteration": abl_sel,
-                   "intact_mmlu_select": intact_mmlu_sel, "pick": pick},
+                   "intact_mmlu_select": intact_mmlu_sel, "pick": pick,
+                   "reached_abliteration": reached_abliteration},
      "law": {str(l): {"slope": LAW[l][0], "offset": LAW[l][1]} for l in DOWN},
      "law_heldout_r2": diag, "law_total": total, "dose_response": dose,
      "test": results, "paired_vs_ours": paired,
